@@ -23,6 +23,7 @@ from .scenario import (
     ScenarioError,
     available_scenarios,
     load_scenario,
+    persona_gender,
     profile_from_dict,
 )
 
@@ -42,6 +43,8 @@ class HeroineData:
     speech: str
     order: int = 100
     profile: Profile | None = None
+    gender: str = "female"
+    same_gender_reply: str = ""
 
 
 @dataclass(frozen=True)
@@ -105,6 +108,8 @@ def load_heroine(slug: str) -> HeroineData:
         speech=data["speech"].strip(),
         order=_as_int(data.get("order"), 100),
         profile=profile,
+        gender=persona_gender(data),
+        same_gender_reply=str(data.get("same_gender_reply") or "").strip(),
     )
 
 

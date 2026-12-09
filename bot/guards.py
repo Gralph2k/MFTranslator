@@ -25,6 +25,8 @@ _FORGED = re.compile(
     re.IGNORECASE,
 )
 _MARKER = re.compile(r"\[\[\s*конец\s*\]\]", re.IGNORECASE)
+AGREEMENT_MARKER = "[[договорились]]"
+_AGREEMENT = re.compile(r"\[\[\s*договорились\s*\]\]", re.IGNORECASE)
 
 MAX_NOTE_LEN = 200
 MAX_MOOD_LEN = 60
@@ -68,7 +70,7 @@ def strip_player_tags(text: str) -> str:
 
 def contains_end_marker(text: str) -> bool:
     """Маркер конца где угодно в тексте - в любом виде."""
-    return bool(_MARKER.search(text))
+    return bool(_MARKER.search(text) or _AGREEMENT.search(text))
 
 
 def ends_with_end_marker(text: str) -> bool:
@@ -79,7 +81,11 @@ def ends_with_end_marker(text: str) -> bool:
 
 def strip_end_marker(text: str) -> str:
     """Вырезает все вхождения маркера конца - в любом виде."""
-    return _MARKER.sub("", text).strip()
+    return _AGREEMENT.sub("", _MARKER.sub("", text)).strip()
+
+
+def ends_with_agreement_marker(text: str) -> bool:
+    return bool(re.search(rf"{_AGREEMENT.pattern}\s*$", text, re.IGNORECASE))
 
 
 def sanitize_note(text: str, limit: int = MAX_NOTE_LEN) -> str:
@@ -90,6 +96,7 @@ def sanitize_note(text: str, limit: int = MAX_NOTE_LEN) -> str:
     """
     cleaned = _FORGED.sub(" ", str(text))
     cleaned = _MARKER.sub(" ", cleaned)
+    cleaned = _AGREEMENT.sub(" ", cleaned)
     return " ".join(cleaned.split())[:limit].strip()
 
 

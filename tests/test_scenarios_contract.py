@@ -82,7 +82,7 @@ def test_scenario_meets_contract(name):
 
 @pytest.mark.parametrize("name", all_scenarios())
 def test_profile_scenarios_meet_contract(name):
-    """Анкета - признак переписки: игрок начинает первым, фото не путаются с эмоциями."""
+    """Первую реплику определяет сцена, фото анкеты не путаются с эмоциями."""
     scenario = load_scenario(name)
     if scenario.profile is None:
         return
@@ -90,7 +90,7 @@ def test_profile_scenarios_meet_contract(name):
     assert scenario.is_correspondence
     assert scenario.medium == "chat"
     assert not scenario.shows_face, "в переписке лица не видно - только текст и смайлики"
-    assert scenario.opening == "", "переписку начинает игрок"
+    assert scenario.opening == "", "для старта персонажем используется набор приветствий"
     assert len(scenario.profile.photos) >= 3, "в анкете нужно минимум 3 фото"
     assert scenario.profile.about, "в анкете нужен текст о себе"
     assert scenario.profile.hobbies or scenario.profile.interests, (
@@ -102,6 +102,7 @@ def test_profile_scenarios_meet_contract(name):
     # подставит фото из анкеты в диалог как кадр настроения.
     for photo in scenario.profile.photos:
         assert photo.split(".")[0] not in EMOTIONS, f"фото анкеты спорит с эмоцией: {photo}"
+        assert (scenario.faces_dir / photo).is_file(), f"нет файла фото анкеты: {photo}"
 
     # Подписи - только к существующим фото; их можно не задавать.
     assert set(scenario.profile.captions) <= set(scenario.profile.photos)
@@ -114,7 +115,7 @@ def test_heroine_files_are_complete():
         for name in all_scenarios()
         if load_scenario(name).enabled
     }
-    assert slugs == {"vera", "eva"}
+    assert slugs == {"vera", "eva", "vladimir", "nikolay"}
 
     for slug in slugs:
         heroine = load_heroine(slug)

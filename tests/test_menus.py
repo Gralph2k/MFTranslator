@@ -25,11 +25,15 @@ def test_heroines_menu_lists_only_active_heroines():
         "profile:start",
         "menu:heroine:vera",
         "menu:heroine:eva",
+        "menu:heroine:vladimir",
+        "menu:heroine:nikolay",
     ]
     texts = _texts(markup)
     assert texts[0] == "Проверка анкеты"
     assert texts[1].startswith("Вера, 30")
     assert texts[2].startswith("Ева, 26")
+    assert texts[3].startswith("Владимир, 35")
+    assert texts[4].startswith("Николай, 23")
 
 
 def test_heroines_menu_without_check_for_bridge():
@@ -38,6 +42,8 @@ def test_heroines_menu_without_check_for_bridge():
         "profile:start",
         "menu:heroine:vera",
         "menu:heroine:eva",
+        "menu:heroine:vladimir",
+        "menu:heroine:nikolay",
     ]
 
 
@@ -59,6 +65,33 @@ def test_eva_menu_lists_scenarios_in_story_order():
         "menu:start:first_date/eva",
         "menu:list",
     ]
+
+
+def test_nikolay_menu_lists_scenarios_in_story_order():
+    markup = heroine_menu("nikolay")
+
+    assert _callbacks(markup) == [
+        "menu:start:first_message/nikolay",
+        "menu:start:first_call/nikolay",
+        "menu:start:first_date/nikolay",
+        "menu:list",
+    ]
+    assert _texts(markup)[:3] == ["Первое сообщение", "Первый созвон", "Первое свидание"]
+
+
+def test_after_nikolay_chat_continues_to_call():
+    markup = after_finish_menu("first_message/nikolay")
+
+    assert _callbacks(markup) == ["menu:start:first_call/nikolay", "menu:main"]
+    assert _texts(markup)[0] == "Продолжить: Первый созвон"
+
+
+def test_after_nikolay_call_continues_to_date():
+    markup = after_finish_menu("first_call/nikolay")
+
+    assert _callbacks(markup) == ["menu:start:first_date/nikolay", "menu:main"]
+    assert _texts(markup)[0] == "Продолжить: Первое свидание"
+    assert _callbacks(after_finish_menu("first_date/nikolay")) == _callbacks(heroines_menu())
 
 
 def test_disabled_scenarios_are_not_in_any_menu():
@@ -106,4 +139,4 @@ def test_after_eva_chat_continues_eva_chain():
 
 def test_scenario_title_is_readable():
     assert scenario_title("first_message/vera") == "Первое сообщение"
-    assert len(heroines()) == 2
+    assert len(heroines()) == 4

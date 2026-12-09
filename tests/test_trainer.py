@@ -8,7 +8,6 @@ import pytest
 from bot import telegram_bot
 from bot.engine import DialogueEngine
 from bot.llm import FakeLLM
-from bot.heroines import heroines
 from bot.scenario import load_scenario
 from bot.storage import Storage
 from bot.telegram_bot import Trainer
@@ -85,8 +84,13 @@ def test_unknown_scenario_is_rejected(store):
         trainer.start_session(telegram_id=6, scenario_id="нет_такого")
 
 
+IMPRESSION = "Мне легче было говорить, когда в разговоре появилось место для пауз."
+IMPRESSION_DETAIL = "место для пауз"
+
 DEBRIEF = json.dumps(
     {
+        "impression": IMPRESSION,
+        "impression_detail": IMPRESSION_DETAIL,
         "scores": {
             "noticing": 2,
             "questions": 1,
@@ -132,64 +136,54 @@ async def test_start_shows_landing_without_scenario(store, monkeypatch):
     assert any("Проверка анкеты" in text for text in message.sent)
 
 
-async def test_restart_anti_repeats_the_last_heroine(store, monkeypatch):
-    """Если прошлый разговор был с Верой, случайный выбор её исключает."""
-    trainer = Trainer(DialogueEngine(FakeLLM([])), store, load_scenario(), with_faces=False)
-    trainer.start_session(telegram_id=1, scenario_id="first_message/vera")
-    # Закрываем разговор и «перезапускаем процесс»: ни активной сцены в базе,
-    # ни копии в памяти - иначе /restart просто повторил бы ту же сцену.
-    stored = store.get_active_session(store.ensure_user(1))
-    store.save_session(stored.id, stored.state, stored.history, stored.user_turns, finished=True)
-    trainer.sessions.pop(1, None)
-
-    seen: dict[str, str | None] = {}
-
-    def pick(last=None):
-        seen["last"] = last
-        return heroines()[1]
-
+async def test_restart_without_active_scene_offers_profile_confirmation(store, monkeypatch):
+    trainer = _trainer(store)
+    store.save_player_details(store.ensure_user(1), "Саша", 32, "male")
     monkeypatch.setattr(telegram_bot, "_trainer_instance", trainer)
-    monkeypatch.setattr(telegram_bot, "random_heroine", pick)
 
-    await telegram_bot.cmd_restart(FakeMessage("/restart"))
+    message = FakeMessage("/restart")
+    await telegram_bot.cmd_restart(message)
 
-    assert seen["last"] == "vera"
-    session = trainer.get_session(1)
-    assert session is not None
-    assert session.scenario.id == "first_message/eva"
+    assert "Саша, 32" in message.sent[-1]
+    assert trainer.player_entries[1].purpose == "menu"
+    assert trainer.get_session(1) is None
 
 
 async def test_restart_does_not_relaunch_a_disabled_scenario(store, monkeypatch):
-    """Активную выключенную сцену /restart меняет на случайную героиню."""
-    trainer = Trainer(DialogueEngine(FakeLLM([])), store, load_scenario(), with_faces=False)
+    trainer = _trainer(store)
     trainer.start_session(telegram_id=1, scenario_id="friday_evening/anya")
-
+    store.save_player_details(store.ensure_user(1), "Саша", 32, "male")
     monkeypatch.setattr(telegram_bot, "_trainer_instance", trainer)
-    monkeypatch.setattr(
-        telegram_bot, "random_heroine", lambda last=None: heroines()[1]
-    )
 
     await telegram_bot.cmd_restart(FakeMessage("/restart"))
 
-    session = trainer.get_session(1)
-    assert session is not None
-    assert session.scenario.id == "first_message/eva"
+    assert trainer.player_entries[1].purpose == "menu"
+    assert trainer.player_entries[1].scenario_id is None
 
 
-async def test_debrief_arrives_as_soon_as_turns_run_out(store, monkeypatch):
-    llm = FakeLLM(["Ладно.", json.dumps({"trust": 0.5}), DEBRIEF])
+@pytest.mark.parametrize("ends_by_persona", [False, True])
+async def test_impression_precedes_automatic_debrief(store, monkeypatch, ends_by_persona):
+    reply = "На этом всё. [[конец]]" if ends_by_persona else "Ладно."
+    llm = FakeLLM([reply, json.dumps({"trust": 0.5}), DEBRIEF])
     trainer = Trainer(DialogueEngine(llm), store, load_scenario(), with_faces=False)
     monkeypatch.setattr(telegram_bot, "_trainer_instance", trainer)
 
     session = trainer.start_session(telegram_id=1)
-    session.user_turns = session.scenario.turn_limit - 1
-    message = FakeMessage("Я рядом.")
+    session.user_turns = 1 if ends_by_persona else session.scenario.turn_limit - 1
+    message = FakeMessage("Я рядом. Пусть у нас будет место для пауз.")
 
     await telegram_bot.on_text(message)
 
     assert session.finished is True
-    assert any("Разбор" in text for text in message.sent)
-    assert store.last_debrief(store.ensure_user(1)) is not None
+    assert session.ended_by_persona is ends_by_persona
+    impression = (
+        f"Впечатление от разговора · {session.scenario.persona.name}\n"
+        f"{IMPRESSION} Пока не знаю, хочется ли продолжить общение."
+    )
+    assert message.sent[-3] == impression
+    debrief = store.last_debrief(store.ensure_user(1))
+    assert debrief is not None and debrief.startswith("Разбор психолога")
+    assert message.sent[-2] == debrief
 
 
 async def test_finished_scenario_is_reported_to_owner(store, monkeypatch):
@@ -236,7 +230,7 @@ async def test_finish_does_not_repeat_an_automatic_debrief(store, monkeypatch):
 
     session = trainer.start_session(telegram_id=1)
     session.user_turns = session.scenario.turn_limit - 1
-    await telegram_bot.on_text(FakeMessage("Я рядом."))
+    await telegram_bot.on_text(FakeMessage("Я рядом. Пусть у нас будет место для пауз."))
 
     message = FakeMessage("/finish")
     await telegram_bot.cmd_finish(message)
@@ -260,6 +254,157 @@ async def test_debrief_is_not_delivered_twice(store, monkeypatch):
 
     assert len(llm.calls) == 1
     assert second.sent == []
+
+
+async def test_finish_retries_failed_debrief_without_repeating_impression(store, monkeypatch):
+    llm = FakeLLM([DEBRIEF])
+    trainer = Trainer(DialogueEngine(llm), store, load_scenario(), with_faces=False)
+    monkeypatch.setattr(telegram_bot, "_trainer_instance", trainer)
+    session = trainer.start_session(telegram_id=1)
+    session.history.append({"role": "user", "content": "Пусть у нас будет место для пауз."})
+    session.user_turns = 1
+
+    class InterruptedMessage(FakeMessage):
+        async def answer(self, text, **kwargs):
+            if text.startswith("Разбор"):
+                raise ConnectionError("send failed")
+            await super().answer(text, **kwargs)
+
+    first = InterruptedMessage("/finish")
+    with pytest.raises(ConnectionError, match="send failed"):
+        await telegram_bot.cmd_finish(first)
+    second = FakeMessage("/finish")
+    await telegram_bot.cmd_finish(second)
+
+    assert first.sent[-1].endswith(f"{IMPRESSION} Пока не знаю, хочется ли продолжить общение.")
+    assert second.sent[0].startswith("Разбор психолога")
+    assert all(IMPRESSION not in text for text in second.sent)
+    assert len(llm.calls) == 1
+
+
+@pytest.mark.parametrize("impression", [
+    None,
+    "Мне показалось, что ты ужасный человек.",
+    "Я поняла, что он ужасный человек.",
+    "Мне понравилась тема. Потом разговор стал напряжённым. В конце я выдохнула.",
+])
+async def test_finish_uses_neutral_impression_if_model_output_is_unsuitable(
+    store, monkeypatch, impression
+):
+    payload = json.loads(DEBRIEF)
+    payload["impression"] = impression
+    trainer = Trainer(
+        DialogueEngine(FakeLLM([json.dumps(payload)])), store, load_scenario(), with_faces=False
+    )
+    monkeypatch.setattr(telegram_bot, "_trainer_instance", trainer)
+    session = trainer.start_session(telegram_id=1)
+    session.user_turns = 1
+    message = FakeMessage("/finish")
+
+    await telegram_bot.cmd_finish(message)
+
+    assert message.sent[-3].endswith(
+        "Мне нужно немного времени, чтобы осмыслить этот разговор. "
+        "Пока не знаю, хочется ли продолжить общение."
+    )
+    assert message.sent[-2].startswith("Разбор психолога")
+
+
+@pytest.mark.parametrize(
+    ("impression", "detail", "satisfaction", "continuation", "expected"),
+    [
+        (
+            "Мне понравилось, как мы разговорились о путешествиях", "путешествия",
+            "enjoyed", "eager_call",
+            "Мне понравилось, как мы разговорились о путешествиях. С нетерпением жду звонка.",
+        ),
+        (
+            "Было скучно, когда мы опять вернулись к теме дождя.", "теме дождя", "bored", "decline",
+            "Было скучно, когда мы опять вернулись к теме дождя. Мне не хочется продолжать общение.",
+        ),
+        (
+            "Мне было скучно, как только ты вернулся к теме дождя.", "дождь", "bored", "decline",
+            "Мне было скучно обсуждать тему «дождь». Мне не хочется продолжать общение.",
+        ),
+        (
+            "Мне понравилось обсуждать горные лыжи.", "горные лыжи", "enjoyed", "open",
+            "Мне понравился разговор. Мне было бы интересно пообщаться ещё.",
+        ),
+        (
+            "Мне просто понравилась беседа.", "путешествия", "enjoyed", "open",
+            "Мне понравилось, когда мы заговорили на тему «путешествия». Мне было бы интересно пообщаться ещё.",
+        ),
+        (
+            "Я разозлилась, когда спорили о разделении счёта.", "разделение счёта", "upset", "firm_decline",
+            "Я разозлилась, когда спорили о разделении счёта. Я точно не хочу продолжать общение.",
+        ),
+        (
+            "Мне было неловко возвращаться к разделению счёта.", "разделение счёта", "mixed", "willing_meeting",
+            "Мне было неловко возвращаться к разделению счёта. Увидимся, как договорились.",
+        ),
+    ],
+)
+async def test_finish_explains_willingness_using_a_detail_from_the_current_conversation(
+    store, monkeypatch, impression, detail, satisfaction, continuation, expected
+):
+    payload = json.loads(DEBRIEF)
+    payload.update(
+        impression=impression, impression_detail=detail,
+        satisfaction=satisfaction, continuation=continuation,
+    )
+    trainer = Trainer(
+        DialogueEngine(FakeLLM([json.dumps(payload)])), store, load_scenario(), with_faces=False
+    )
+    monkeypatch.setattr(telegram_bot, "_trainer_instance", trainer)
+    session = trainer.start_session(telegram_id=1)
+    session.previous = [{"role": "user", "content": "А как насчёт обсудить горные лыжи?"}]
+    session.history.extend([
+        {"role": "user", "content": "Расскажи о путешествиях."},
+        {"role": "assistant", "content": "Мы снова вернулись к теме дождя. Созвонимся завтра?"},
+        {"role": "user", "content": "Да, позвоню завтра."},
+        {"role": "assistant", "content": "На следующей встрече заранее обсудим разделение счёта."},
+    ])
+    session.user_turns = 2
+    message = FakeMessage("/finish")
+
+    await telegram_bot.cmd_finish(message)
+
+    assert message.sent[-3].splitlines()[-1] == expected
+    assert message.sent[-2].startswith("Разбор психолога")
+
+
+@pytest.mark.parametrize("detail", ["ночные поездки", "горные лыжи", None])
+async def test_finish_repairs_the_impression_using_the_current_conversation(
+    store, monkeypatch, detail
+):
+    payload = json.loads(DEBRIEF)
+    payload.update(
+        impression="Мне понравилось, как ты заговорил про ночные поездки.",
+        impression_detail=detail,
+        satisfaction="enjoyed",
+        continuation="eager_call",
+    )
+    llm = FakeLLM([
+        json.dumps(payload),
+        json.dumps({
+            "impression": "Мне понравилось, как мы заговорили про ночные поездки.",
+            "impression_detail": "ночные поездки",
+        }),
+    ])
+    trainer = Trainer(DialogueEngine(llm), store, load_scenario(), with_faces=False)
+    monkeypatch.setattr(telegram_bot, "_trainer_instance", trainer)
+    session = trainer.start_session(telegram_id=1)
+    session.history.append({"role": "user", "content": "Люблю ночные поездки."})
+    session.user_turns = 1
+    message = FakeMessage("/finish")
+
+    await telegram_bot.cmd_finish(message)
+
+    assert message.sent[-3].splitlines()[-1] == (
+        "Мне понравилось, как мы заговорили про ночные поездки. С нетерпением жду звонка."
+    )
+    assert message.sent[-2].startswith("Разбор психолога")
+    assert len(llm.calls) == 2
 
 
 async def test_crisis_message_closes_session_in_database(store, monkeypatch):

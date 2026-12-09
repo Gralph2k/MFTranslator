@@ -22,10 +22,8 @@ class Settings:
     deepseek_model: str
     db_path: Path
     safety_resources: str | None
-    # Проверка анкеты: vision-модель (OpenRouter) и отладочная почта.
+    # Проверка анкеты: ключ Z.AI и отладочная почта.
     vision_api_key: str | None
-    vision_base_url: str
-    vision_model: str
     smtp_host: str | None
     smtp_port: int
     smtp_user: str | None
@@ -42,10 +40,6 @@ class Settings:
     @property
     def has_telegram(self) -> bool:
         return bool(self.telegram_bot_token)
-
-    @property
-    def has_vision(self) -> bool:
-        return bool(self.vision_api_key)
 
     @property
     def debug_email_enabled(self) -> bool:
@@ -93,8 +87,6 @@ def load_settings(env_file: Path | None = None) -> Settings:
         db_path=db_path,
         safety_resources=_clean(os.getenv("SAFETY_RESOURCES")),
         vision_api_key=_clean(os.getenv("VISION_API_KEY")),
-        vision_base_url=os.getenv("VISION_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/"),
-        vision_model=os.getenv("VISION_MODEL", "google/gemini-2.5-flash-lite"),
         smtp_host=_clean(os.getenv("SMTP_HOST")),
         smtp_port=_int_or_none(os.getenv("SMTP_PORT")) or 465,
         smtp_user=_clean(os.getenv("SMTP_USER")),

@@ -1,4 +1,4 @@
-"""Vision-клиент для оценки фото анкеты: OpenRouter, дешёвая модель с глазами.
+"""Клиент Z.AI для оценки фотографий анкеты через GLM.
 
 Отдельный класс, а не ветка DeepSeekLLM: протокол `LLM.complete` умеет только
 текстовые сообщения, DemoLLM в CLI падает на content-частях, а DeepSeek
@@ -18,32 +18,24 @@ import httpx
 from .llm import LLMError, LLMPermanentError, parse_json_object
 from .tls import httpx_verify
 
+ZAI_BASE_URL = "https://api.z.ai/api/paas/v4"
+GLM_VISION_MODEL = "glm-4.6v"
+
 
 @dataclass
 class VisionLLM:
-    """OpenAI-совместимый клиент OpenRouter с повторами на сбоях."""
+    """Клиент GLM с повторами на сбоях."""
 
     api_key: str
-    base_url: str = "https://openrouter.ai/api/v1"
-    model: str = "google/gemini-2.5-flash-lite"
     timeout: float = 90.0
     max_retries: int = 3
-    # У Gemini-моделей на OpenRouter дефолтный лимит выхода бывает мал:
-    # разбор четырёх фото с флагами в него не помещается и обрезается.
     max_tokens: int = 3000
     _client: httpx.AsyncClient | None = field(default=None, init=False, repr=False)
-
-    def _extra_body(self) -> dict[str, Any]:
-        """Z.AI (glm-4.5+) - рейтинговые модели: без отключения размышлений
-        токены уходят в reasoning_content и content приходит пустым."""
-        if "z.ai" in self.base_url or "bigmodel" in self.base_url:
-            return {"thinking": {"type": "disabled"}}
-        return {}
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
             self._client = httpx.AsyncClient(
-                base_url=self.base_url,
+                base_url=ZAI_BASE_URL,
                 timeout=self.timeout,
                 verify=httpx_verify(),
                 headers={
@@ -67,7 +59,7 @@ class VisionLLM:
                 {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}}
             )
         payload = {
-            "model": self.model,
+            "model": GLM_VISION_MODEL,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": content},
@@ -75,7 +67,8 @@ class VisionLLM:
             "max_tokens": self.max_tokens,
             "temperature": 0.2,
             "stream": False,
-            **self._extra_body(),
+            # Отключаем размышления, чтобы модель вернула разбор в content.
+            "thinking": {"type": "disabled"},
         }
 
         client = await self._get_client()

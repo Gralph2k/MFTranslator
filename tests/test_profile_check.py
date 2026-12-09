@@ -5,6 +5,7 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from bot import telegram_bot
@@ -29,6 +30,7 @@ from bot.scenario import load_scenario
 from bot.state import PersonaState
 from bot.storage import Storage
 from bot.telegram_bot import Trainer
+from bot.vision import VisionLLM
 
 TMP_ROOT = Path(__file__).resolve().parent.parent / ".tmp"
 
@@ -441,6 +443,7 @@ async def test_begin_closes_profile_flow(store, monkeypatch):
     trainer = _trainer(store)
     monkeypatch.setattr(telegram_bot, "_trainer_instance", trainer)
     trainer.start_profile_flow(1)
+    store.save_player_details(store.ensure_user(1), "Саша", 32, "male")
 
     await telegram_bot._begin(FakeMessage("start"), trainer, 1, "first_message/vera")
 
@@ -519,50 +522,31 @@ async def test_debug_dump_without_photos_sends_text_only():
 # --- предупреждение о внешнем сервисе ---------------------------------------
 
 
-def _settings(vision_base_url: str, vision_model: str):
-    from bot.config import Settings
-
-    return Settings(
-        telegram_bot_token=None,
-        telegram_proxy=None,
-        deepseek_api_key=None,
-        deepseek_base_url="https://api.deepseek.com",
-        deepseek_model="deepseek-chat",
-        db_path=TMP_ROOT / "warning.db",
-        safety_resources=None,
-        vision_api_key="key",
-        vision_base_url=vision_base_url,
-        vision_model=vision_model,
-        smtp_host=None,
-        smtp_port=465,
-        smtp_user=None,
-        smtp_pass=None,
-        profile_debug_email=None,
-        profile_debug_chat_id=None,
-    )
-
-
-def test_privacy_warning_names_real_provider(store):
-    """Провайдер в предупреждении - из настроек: GLM на проде, без OpenRouter."""
-    trainer = Trainer(
-        DialogueEngine(FakeLLM([])), store, load_scenario(),
-        with_faces=False, settings=_settings("https://api.z.ai/api/paas/v4", "glm-4.6v"),
-    )
-    text = telegram_bot._privacy_warning(trainer)
-    assert "GLM, модель glm-4.6v" in text
-    assert "OpenRouter" not in text
-    assert "Gemini" not in text
+def test_privacy_warning_names_real_provider():
+    text = telegram_bot._privacy_warning()
+    assert "Z.AI, модель glm-4.6v" in text
     assert "У нас ничего не хранится" in text
 
 
-def test_privacy_warning_follows_provider_change(store):
-    trainer = Trainer(
-        DialogueEngine(FakeLLM([])), store, load_scenario(),
-        with_faces=False,
-        settings=_settings("https://openrouter.ai/api/v1", "google/gemini-2.5-flash-lite"),
-    )
-    text = telegram_bot._privacy_warning(trainer)
-    assert "OpenRouter, модель google/gemini-2.5-flash-lite" in text
+async def test_photo_review_uses_glm_at_zai(monkeypatch):
+    async_client = httpx.AsyncClient
+
+    def respond(request):
+        assert str(request.url) == "https://api.z.ai/api/paas/v4/chat/completions"
+        payload = json.loads(request.content)
+        assert payload["model"] == "glm-4.6v"
+        assert payload["thinking"] == {"type": "disabled"}
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+
+    def mocked_client(**kwargs):
+        return async_client(transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", mocked_client)
+    vision = VisionLLM(api_key="test-key")
+    try:
+        assert await vision.review_photos("Правила", "Оцени фото", [b"photo"]) == {}
+    finally:
+        await vision.aclose()
 
 
 def test_consultant_keeps_user_voice():

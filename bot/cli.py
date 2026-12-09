@@ -141,6 +141,10 @@ def _demo_debrief(rubric_ids: list[str] | None = None) -> str:
         scores[ids[-1]] = 0
 
     payload = {
+        "impression": "Мне понравилось, что в разговоре было место для пауз.",
+        "impression_detail": "место для пауз",
+        "satisfaction": "enjoyed",
+        "continuation": "open",
         "scores": scores,
         "summary": "Разговор шёл нормально, но ты несколько раз спешил: пауза после "
                    "вопроса сработала бы лучше.",
@@ -258,8 +262,9 @@ async def run(provider: str, scenario_name: str) -> int:
     engine = DialogueEngine(llm)
     # В созвоне персонаж опирается на канонную переписку: в CLI у игрока нет
     # сохранённой прошлой попытки, как в боте, поэтому берём канон.
-    previous = scenario.canon_history if scenario.is_call else None
-    session = engine.start(scenario, previous)
+    previous = list(scenario.canon_history)
+    greeting = await engine.choose_greeting(scenario)
+    session = engine.start(scenario, previous, opening=greeting)
 
     print(f"=== {scenario.title} ===")
     print(rules_text(scenario))
@@ -272,8 +277,8 @@ async def run(provider: str, scenario_name: str) -> int:
         print()
         print("Анкета в приложении знакомств:")
         _print_profile(scenario)
-    if scenario.opening.strip():
-        print(f"\n{scenario.opening}\n")
+    if session.history:
+        print(f"\n{session.history[0]['content']}\n")
     else:
         print()
 
@@ -325,6 +330,7 @@ async def run(provider: str, scenario_name: str) -> int:
         return 1
 
     print("\n" + "=" * 40)
+    print(debrief.render_impression(scenario) + "\n")
     print(debrief.render(scenario))
     return 0
 

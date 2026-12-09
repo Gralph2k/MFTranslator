@@ -24,6 +24,13 @@ CREATE TABLE IF NOT EXISTS users (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS player_profiles (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    age INTEGER NOT NULL CHECK (age BETWEEN 18 AND 99),
+    gender TEXT NOT NULL CHECK (gender IN ('male', 'female'))
+);
+
 CREATE TABLE IF NOT EXISTS sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -70,6 +77,13 @@ CREATE INDEX IF NOT EXISTS idx_profile_checks_user ON profile_checks(user_id, co
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+@dataclass(frozen=True)
+class PlayerDetails:
+    name: str
+    age: int
+    gender: str
 
 
 @dataclass
@@ -215,6 +229,24 @@ class Storage:
             )
             self._conn.commit()
             return int(cursor.lastrowid)
+
+    def get_player_details(self, user_id: int) -> PlayerDetails | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT name, age, gender FROM player_profiles WHERE user_id = ?", (user_id,)
+            ).fetchone()
+        return PlayerDetails(**dict(row)) if row is not None else None
+
+    def save_player_details(self, user_id: int, name: str, age: int, gender: str) -> PlayerDetails:
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO player_profiles (user_id, name, age, gender) VALUES (?, ?, ?, ?)
+                   ON CONFLICT(user_id) DO UPDATE SET
+                       name = excluded.name, age = excluded.age, gender = excluded.gender""",
+                (user_id, name, age, gender),
+            )
+            self._conn.commit()
+        return PlayerDetails(name, age, gender)
 
     def create_session(
         self,

@@ -53,7 +53,9 @@ def test_faces_live_next_to_the_scenario():
         assert scenario.faces_dir == scenario.dir / "images"
 
 
-@pytest.mark.parametrize("name", ["first_date/vera", "friday_evening/anya", "reunion_call/ira"])
+@pytest.mark.parametrize(
+    "name", ["first_date/vera", "first_date/nikolay", "friday_evening/anya", "reunion_call/ira"]
+)
 def test_every_emotion_has_a_picture(name):
     """У каждого сценария есть файл на каждую эмоцию."""
     scenario = load_scenario(name)

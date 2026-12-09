@@ -45,6 +45,8 @@ class Persona:
     relation: str
     traits: list[str]
     speech: str
+    gender: str = "female"
+    same_gender_reply: str = ""
 
 
 @dataclass(frozen=True)
@@ -124,6 +126,8 @@ class Scenario:
     enabled: bool = True
     # Заготовки реплик для CLI-демо: у каждой героини свой голос.
     demo_replies: tuple[str, ...] = ()
+    greetings: tuple[str, ...] = ()
+    late_invitation: str = ""
 
     @property
     def max_score(self) -> int:
@@ -172,6 +176,8 @@ def _build_persona(
             relation=_require(persona_raw, "relation", str, "persona"),
             traits=list(_require(persona_raw, "traits", list, "persona")),
             speech=_require(persona_raw, "speech", str, "persona"),
+            gender=persona_gender(persona_raw),
+            same_gender_reply=str(persona_raw.get("same_gender_reply") or "").strip(),
         )
     else:
         relation = str(data.get("relation") or "").strip()
@@ -184,12 +190,21 @@ def _build_persona(
             relation=relation,
             traits=list(heroine.traits),
             speech=heroine.speech,
+            gender=heroine.gender,
+            same_gender_reply=heroine.same_gender_reply,
         )
 
     speech_extra = str(data.get("speech_extra") or "").strip()
     if speech_extra:
         persona = replace(persona, speech=f"{persona.speech.rstrip()} {speech_extra}")
     return persona
+
+
+def persona_gender(data: dict[str, Any]) -> str:
+    gender = data.get("gender", "female")
+    if gender not in ("male", "female"):
+        raise ScenarioError("Пол персонажа должен быть male или female")
+    return gender
 
 
 def scenario_from_dict(
@@ -241,6 +256,12 @@ def scenario_from_dict(
     # контракты (у переписки анкета есть, у сцены вживую - нет) не ломаются.
 
     persona = _build_persona(data, persona_raw, heroine)
+    greetings = tuple(_text_list(data.get("greetings"), "greetings"))
+    if greetings and (medium != "chat" or opening.strip()):
+        raise ScenarioError("greetings допустимы только в переписке с пустым opening")
+    late_invitation = str(data.get("late_invitation") or "").strip()
+    if late_invitation and (persona.gender != "male" or medium not in {"chat", "call"}):
+        raise ScenarioError("late_invitation требует мужского персонажа в переписке или созвоне")
 
     levers = _require(data, "levers", dict, "сценарий")
     rubric_raw = _require(data, "rubric", list, "сценарий")
@@ -292,6 +313,8 @@ def scenario_from_dict(
         heroine=heroine_slug,
         enabled=_as_bool(data.get("enabled"), True),
         demo_replies=tuple(_text_list(data.get("demo_replies"), "сценарий")),
+        greetings=greetings,
+        late_invitation=late_invitation,
     )
 
 

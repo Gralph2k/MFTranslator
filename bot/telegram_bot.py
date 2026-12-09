@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+from secrets import token_hex
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -23,13 +24,13 @@ from aiogram.types import (
 )
 
 from .config import Settings, load_settings
-from .guards import END_MARKER, wrap_player_text
+from .guards import END_MARKER, PROFILE_TAG, wrap_player_text
 from .email_debug import send_debug_email
 from .engine import DialogueEngine, DialogueSession, _trim
 from .faces import emotion_for_state, face_path
 from .launcher import clear_pid, write_pid
 from .llm import DeepSeekLLM, LLM, parse_json_object
-from .heroines import random_heroine, story_scenarios
+from .heroines import story_scenarios
 from .menus import (
     after_finish_menu,
     heroine_menu,
@@ -67,8 +68,8 @@ from .prompts import (
 from .safety import CrisisDetected, detect_crisis, safety_message
 from .scenario import Scenario, ScenarioError, load_scenario
 from .state import PersonaState
-from .storage import Storage, StoredProfileCheck, StoredSession
-from .vision import VisionLLM
+from .storage import PlayerDetails, Storage, StoredProfileCheck, StoredSession
+from .vision import GLM_VISION_MODEL, VisionLLM
 
 log = logging.getLogger(__name__)
 router = Router()
@@ -94,6 +95,16 @@ class ProfileFlow:
     photo_review: PhotoReview | None = None
 
 
+@dataclass
+class PlayerEntry:
+    purpose: str
+    scenario_id: str | None = None
+    phase: str = "name"
+    name_age: tuple[str, int] | None = None
+    bio: str = ""
+    token: str = field(default_factory=lambda: token_hex(4))
+
+
 class Trainer:
     """Связывает Telegram, движок и хранилище. Держит сессии в памяти."""
 
@@ -115,6 +126,7 @@ class Trainer:
         self.with_faces = with_faces
         self.sessions: dict[int, DialogueSession] = {}
         self.profile_flows: dict[int, ProfileFlow] = {}
+        self.player_entries: dict[int, PlayerEntry] = {}
         self._scenarios: dict[str, Scenario] = {default_scenario.id: default_scenario}
         # Telegram хранит загруженный файл у себя: второй раз шлём по file_id,
         # иначе каждый ход тратит время на загрузку полумегабайтной картинки.
@@ -158,6 +170,7 @@ class Trainer:
             history=stored.history,
             user_turns=stored.user_turns,
             ended_by_persona=stored.ended_by_persona,
+            next_step_agreed=stored.state.get("next_step_agreed") is True,
             finished=stored.finished,
             session_id=stored.id,
             previous=self._previous_chat(user_id, scenario),
@@ -168,19 +181,7 @@ class Trainer:
         self.sessions[telegram_id] = session
         return session
 
-    def last_heroine(self, telegram_id: int) -> str | None:
-        """Героиня последней сессии - чтобы `/start` не выдавал её же подряд."""
-        user_id = self.storage.ensure_user(telegram_id)
-        stored = self.storage.last_session(user_id)
-        if stored is None:
-            return None
-        try:
-            scenario = self.scenario_by_id(stored.scenario)
-        except ScenarioError:
-            return None
-        return scenario.heroine or None
-
-    def start_session(self, telegram_id: int, scenario_id: str | None = None) -> DialogueSession:
+    def end_current_session(self, telegram_id: int) -> None:
         user_id = self.storage.ensure_user(telegram_id)
         old = self.storage.get_active_session(user_id)
         if old is not None:
@@ -192,9 +193,16 @@ class Trainer:
                 finished=True,
                 ended_by_persona=old.ended_by_persona,
             )
+        self.sessions.pop(telegram_id, None)
 
+    def start_session(
+        self, telegram_id: int, scenario_id: str | None = None, *, opening: str | None = None,
+    ) -> DialogueSession:
         scenario = self.default_scenario if scenario_id is None else self.scenario_by_id(scenario_id)
-        session = self.engine.start(scenario, self._previous_chat(user_id, scenario))
+        user_id = self.storage.ensure_user(telegram_id)
+        self.end_current_session(telegram_id)
+
+        session = self.engine.start(scenario, self._previous_chat(user_id, scenario), opening=opening)
         self._apply_profile(user_id, session)
         session.session_id = self.storage.create_session(
             user_id, scenario.id, session.state.to_mapping(), session.history
@@ -205,12 +213,23 @@ class Trainer:
     def _apply_profile(self, user_id: int, session: DialogueSession) -> None:
         """Заполненная анкета: +3 хода и выжимка (текст + фото) для промпта героини."""
         profile = self.storage.last_completed_profile(user_id)
+        player = self.storage.get_player_details(user_id)
+        gender = "female" if session.scenario.persona.gender == "male" else "male"
         if profile is None:
+            if player is not None:
+                data = f"Имя: {player.name}\nВозраст: {player.age}"
+                session.player_profile = "Данные собеседника:\n" + wrap_player_text(data, tag=PROFILE_TAG)
             return
         session.bonus_turns = PROFILE_BONUS_TURNS
         session.player_profile = player_profile_block(
-            profile.name, profile.age, profile.bio, profile.photo_contents
+            player.name if player else profile.name,
+            player.age if player else profile.age,
+            profile.bio, profile.photo_contents, gender=gender,
         )
+
+    def profile_gender(self, flow: ProfileFlow) -> str:
+        details = self.storage.get_player_details(flow.check.user_id)
+        return details.gender if details else "male"
 
     def _previous_chat(self, user_id: int, scenario: Scenario) -> list[dict[str, str]]:
         """Переписка из сценария-продолжения: последняя удачная попытка или канон.
@@ -237,9 +256,12 @@ class Trainer:
     def persist(self, telegram_id: int, session: DialogueSession) -> None:
         if session.session_id is None:
             return
+        state = session.state.to_mapping()
+        if session.next_step_agreed:
+            state["next_step_agreed"] = True
         self.storage.save_session(
             session.session_id,
-            session.state.to_mapping(),
+            state,
             session.history,
             session.user_turns,
             session.finished,
@@ -418,54 +440,165 @@ async def cmd_start(message: Message) -> None:
     trainer = _trainer(message)
     # /start - лендинг бота: что здесь можно и зачем. Сценарий игрок выбирает сам.
     async with trainer.user_lock(message.from_user.id):
+        trainer.player_entries.pop(message.from_user.id, None)
         trainer.close_profile_flow(message.from_user.id)
     await _send_long(message, start_intro(), reply_markup=heroines_menu())
 
 
 async def _begin(
     target: Message,
-    trainer: "Trainer",
+    trainer: Trainer,
     telegram_id: int,
     scenario_id: str | None = None,
 ) -> None:
-    """Начинает сценарий: сначала правила, потом описание и картинки."""
+    """Проверяет базовые данные перед запуском любого сценария."""
     async with trainer.user_lock(telegram_id):
-        # Сценарий забирает тексты себе: активная проверка анкеты закрывается,
-        # иначе её флоу-хендлер перехватывал бы реплики диалога.
-        trainer.close_profile_flow(telegram_id)
         try:
-            session = trainer.start_session(telegram_id, scenario_id)
+            scenario = trainer.scenario_by_id(scenario_id) if scenario_id else trainer.default_scenario
         except ScenarioError:
             await target.answer("Такого сценария нет. /menu - список.")
             return
+        if not scenario.enabled:
+            await target.answer("Этот сценарий выключен. Выбери другой.", reply_markup=heroines_menu())
+            return
+        trainer.player_entries.pop(telegram_id, None)
+        user_id = trainer.storage.ensure_user(telegram_id)
+        details = trainer.storage.get_player_details(user_id)
+        if details is None:
+            await _request_player(target, trainer, telegram_id, PlayerEntry("scene", scenario.id))
+            return
+        await _open_scene(target, trainer, telegram_id, scenario, details)
 
-        trainer.persist(telegram_id, session)
-        # 1. «Это тренажёр», как играть и команды - без подсказки на первый ход.
-        await _send_long(target, rules_text(session.scenario))
 
-        if session.scenario.is_correspondence:
-            # 2. Описание сценария, 3. её анкета - подписи с «о себе» разнесены по фото.
-            await _send_long(target, backstory_text(session.scenario))
-            # 3. Анкета с картинками и подписями. «Ход твой» уже сказано в описании,
-            #    поэтому отдельного сообщения с подсказкой нет.
-            await _send_profile(target, trainer, session.scenario)
-        elif session.scenario.is_call:
-            # 2. Описание сцены, 3. экран исходящего звонка, 4. её «алло».
-            await _send_long(target, backstory_text(session.scenario))
-            await _send_call_screen(target, session.scenario)
-            if session.scenario.opening.strip():
-                await target.answer(session.scenario.opening)
-        else:
-            # 2. Описание сцены, 3. первая реплика персонажа приходит с её лицом.
-            await _send_long(target, backstory_text(session.scenario))
-            opening = session.scenario.opening
-            if not await _send_face(target, trainer, session, opening):
-                await target.answer(opening)
+async def _open_scene(
+    target: Message, trainer: Trainer, telegram_id: int, scenario: Scenario, details: PlayerDetails,
+) -> None:
+    """Запускает подтверждённую сцену. Замок игрока уже взят."""
+    trainer.close_profile_flow(telegram_id)
+    if details.gender == scenario.persona.gender:
+        trainer.end_current_session(telegram_id)
+        partner = "женщинами" if scenario.persona.gender == "male" else "мужчинами"
+        response = scenario.persona.same_gender_reply or f"Привет. Я знакомлюсь с {partner}. Давай на этом остановимся."
+        await target.answer(f"{scenario.persona.name}: {response}", reply_markup=heroines_menu())
+        return
+
+    profile = None
+    if scenario.greetings:
+        profile = trainer.storage.last_completed_profile(trainer.storage.ensure_user(telegram_id))
+    opening = await trainer.engine.choose_greeting(scenario, profile.bio if profile else "")
+    session = trainer.start_session(telegram_id, scenario.id, opening=opening)
+    await _send_long(target, rules_text(scenario))
+    await _send_long(target, backstory_text(scenario))
+
+    if scenario.is_correspondence:
+        await _send_profile(target, trainer, scenario)
+        if opening:
+            await target.answer(opening)
+    elif scenario.is_call:
+        if trainer.with_faces:
+            await _send_call_screen(target, scenario)
+        if scenario.opening.strip():
+            await target.answer(scenario.opening)
+    elif not await _send_face(target, trainer, session, scenario.opening):
+        await target.answer(scenario.opening)
+
+
+def _player_buttons(entry: PlayerEntry, *buttons: tuple[str, str]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=label, callback_data=f"player:{entry.token}:{action}")
+        for label, action in buttons
+    ]])
+
+
+async def _request_player(
+    target: Message, trainer: Trainer, telegram_id: int, entry: PlayerEntry,
+    details: PlayerDetails | None = None,
+) -> None:
+    trainer.player_entries[telegram_id] = entry
+    if details is not None:
+        entry.phase = "confirm"
+        gender = "женщина" if details.gender == "female" else "мужчина"
+        label = "Повторить сцену" if entry.purpose == "scene" else "Продолжить"
+        await target.answer(
+            f"Твои данные — {details.name}, {details.age}, {gender}.",
+            reply_markup=_player_buttons(entry, (label, "keep"), ("Изменить данные", "edit")),
+        )
+        return
+    user_id = trainer.storage.ensure_user(telegram_id)
+    legacy = trainer.storage.last_completed_profile(user_id) or trainer.storage.get_active_profile_check(user_id)
+    age_min, age_max = load_config()["age_range"]
+    if legacy is not None and legacy.name and legacy.age is not None and age_min <= legacy.age <= age_max:
+        entry.phase = "confirm"
+        entry.name_age = (legacy.name, legacy.age)
+        await target.answer(
+            f"Из анкеты — {legacy.name}, {legacy.age}. Подтверди имя и возраст.",
+            reply_markup=_player_buttons(entry, ("Подтвердить", "keep"), ("Изменить данные", "edit")),
+        )
+        return
+    await _ask_player_name(target)
+
+
+async def _ask_player_name(target: Message) -> None:
+    await target.answer("Как к тебе обращаться и сколько тебе лет? Напиши одним сообщением, например «Саша, 32».")
+
+
+async def _ask_player_gender(target: Message, entry: PlayerEntry) -> None:
+    entry.phase = "gender"
+    await target.answer(
+        "Выбери пол — это нужно для знакомства с персонажами и проверки анкеты.",
+        reply_markup=_player_buttons(entry, ("Женщина", "female"), ("Мужчина", "male")),
+    )
+
+
+async def _continue_entry(
+    target: Message, trainer: Trainer, telegram_id: int, entry: PlayerEntry, details: PlayerDetails,
+) -> None:
+    trainer.player_entries.pop(telegram_id, None)
+    if entry.purpose == "check":
+        await _run_check(target, trainer, telegram_id, confirmed=True, pending_bio=entry.bio)
+    elif entry.scenario_id:
+        await _open_scene(target, trainer, telegram_id, trainer.scenario_by_id(entry.scenario_id), details)
+    else:
+        await target.answer("Выбери персонажа.", reply_markup=heroines_menu())
+
+
+@router.callback_query(F.data.startswith("player:"))
+async def on_player_details(callback: CallbackQuery) -> None:
+    target = callback.message
+    trainer = _trainer(target)
+    telegram_id = callback.from_user.id
+    await callback.answer()
+    parts = (callback.data or "").split(":", 2)
+    if len(parts) != 3:
+        return
+    _, token, action = parts
+    async with trainer.user_lock(telegram_id):
+        entry = trainer.player_entries.get(telegram_id)
+        if entry is None or entry.token != token:
+            return
+        user_id = trainer.storage.ensure_user(telegram_id)
+        if entry.phase == "confirm" and action == "edit":
+            entry.phase = "name"
+            entry.name_age = None
+            await _ask_player_name(target)
+        elif entry.phase == "confirm" and action == "keep":
+            details = trainer.storage.get_player_details(user_id)
+            if details is None:
+                await _ask_player_gender(target, entry)
+            else:
+                await _continue_entry(target, trainer, telegram_id, entry, details)
+        elif entry.phase == "gender" and entry.name_age and action in ("male", "female"):
+            name, age = entry.name_age
+            details = trainer.storage.save_player_details(user_id, name, age, action)
+            await _continue_entry(target, trainer, telegram_id, entry, details)
 
 
 @router.message(Command("menu"))
 async def cmd_menu(message: Message) -> None:
-    await message.answer("Выбери героиню:", reply_markup=heroines_menu())
+    trainer = _trainer(message)
+    async with trainer.user_lock(message.from_user.id):
+        trainer.player_entries.pop(message.from_user.id, None)
+    await message.answer("Выбери персонажа.", reply_markup=heroines_menu())
 
 
 @router.message(Command("scenario"))
@@ -474,17 +607,17 @@ async def cmd_scenario(message: Message) -> None:
     parts = (message.text or "").split(maxsplit=1)
 
     if len(parts) == 1:
-        await message.answer("Выбери героиню:", reply_markup=heroines_menu())
+        await cmd_menu(message)
         return
 
     scenario_id = parts[1].strip()
     try:
         scenario = trainer.scenario_by_id(scenario_id)
     except ScenarioError:
-        await message.answer("Такого сценария нет. /menu - список героинь.")
+        await message.answer("Такого сценария нет. /menu - список персонажей.")
         return
     if not scenario.enabled:
-        await message.answer("Этот сценарий выключен. /menu - выбрать героиню.")
+        await message.answer("Этот сценарий выключен. /menu - выбрать персонажа.")
         return
     await _begin(message, trainer, message.from_user.id, scenario_id)
 
@@ -492,15 +625,13 @@ async def cmd_scenario(message: Message) -> None:
 @router.message(Command("restart"))
 async def cmd_restart(message: Message) -> None:
     trainer = _trainer(message)
-    current = trainer.get_session(message.from_user.id)
-    # Активную сцену повторяем; выключенную или отсутствующую - меняем на случайную
-    # героиню, чтобы /restart не запускал сценарий «на будущее».
-    if current is not None and current.scenario.enabled:
-        scenario_id = current.scenario.id
-    else:
-        last = trainer.last_heroine(message.from_user.id)
-        scenario_id = random_heroine(last).first_scenario
-    await _begin(message, trainer, message.from_user.id, scenario_id)
+    telegram_id = message.from_user.id
+    async with trainer.user_lock(telegram_id):
+        current = trainer.get_session(telegram_id)
+        scenario_id = current.scenario.id if current is not None and current.scenario.enabled else None
+        purpose = "scene" if scenario_id else "menu"
+        details = trainer.storage.get_player_details(trainer.storage.ensure_user(telegram_id))
+        await _request_player(message, trainer, telegram_id, PlayerEntry(purpose, scenario_id), details)
 
 
 @router.message(Command("finish"))
@@ -509,7 +640,7 @@ async def cmd_finish(message: Message) -> None:
     async with trainer.user_lock(message.from_user.id):
         session = trainer.get_session(message.from_user.id)
         if session is None or session.user_turns == 0:
-            await message.answer("Разбирать пока нечего: сначала поговори с ней. /start")
+            await message.answer("Разбирать пока нечего. Выбери сцену через /menu.")
             return
         if session.debrief_sent:
             await message.answer("Разбор уже был выше. Новый разговор - /restart.")
@@ -528,34 +659,35 @@ async def _deliver_debrief(
         # Второй разбор того же разговора не тратит запрос и не дублирует текст.
         # Страховка на случай гонки апдейтов сверх замка пользователя.
         return
-    await target.answer("Секунду, собираю разбор...")
-    try:
-        debrief = await trainer.engine.debrief(session)
-    except Exception:
-        log.exception("debrief failed")
-        await target.answer("Разбор не получился - сервер задумался. Попробуй ещё раз через пару минут.")
-        return
+    if session.pending_debrief is None:
+        await target.answer("Секунду, собираю разбор...")
+        try:
+            session.pending_debrief = await trainer.engine.debrief(session)
+        except Exception:
+            log.exception("debrief failed")
+            await target.answer("Разбор не получился - сервер задумался. Попробуй ещё раз через пару минут.")
+            return
 
+    debrief = session.pending_debrief
     text = debrief.render(session.scenario)
-    # Сначала доставляем игроку, потом фиксируем в базе и памяти: сбой отправки
-    # не должен навсегда отнимать разбор (раньше сессия закрывалась до отправки,
-    # и повторный /finish получал «Разбор уже был выше»). Если отправка упала -
-    # ничего не помечено, игрок просто повторяет /finish.
-    await _send_face(target, trainer, session, "Так она закончила разговор.")
+    if not session.impression_sent:
+        await _send_face(target, trainer, session, "Последний момент разговора.")
+        await target.answer(debrief.render_impression(session.scenario))
+        session.impression_sent = True
+    # Сохраняем разбор после доставки. При сбое /finish повторит отправку разбора.
     await _send_long(target, text)
-    await target.answer(
-        "Что дальше?", reply_markup=after_finish_menu(session.scenario.id)
-    )
     trainer.persist(telegram_id, session)
     if session.session_id is not None:
         trainer.storage.save_debrief(session.session_id, text)
     session.debrief_sent = True
+    session.pending_debrief = None
     # Отчёт владельцу: переписка и разбор каждого завершённого сценария.
     _notify_owner(
         target.bot,
         trainer,
         _scenario_report(telegram_id, session, text),
     )
+    await target.answer("Что дальше?", reply_markup=after_finish_menu(session.scenario.id))
 
 
 def _scenario_report(
@@ -612,45 +744,36 @@ def _finish_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def _vision_provider_label(trainer: "Trainer") -> str:
-    """Куда на самом деле уходят фото: имя провайдера и модель из настроек.
-
-    Текст предупреждения не должен врать при смене VISION_*: провайдера
-    вычисляем из base_url, а не пишем руками в конфиг.
-    """
-    settings = trainer.settings
-    if settings is None or not settings.vision_base_url:
-        return "внешняя нейросеть"
-    host = settings.vision_base_url.split("//")[-1].split("/")[0].lower()
-    if "z.ai" in host or "bigmodel" in host:
-        provider = "GLM"
-    elif "openrouter" in host:
-        provider = "OpenRouter"
-    else:
-        provider = host
-    return f"{provider}, модель {settings.vision_model}"
-
-
-def _privacy_warning(trainer: "Trainer") -> str:
+def _privacy_warning() -> str:
     """Предупреждение перед фото: внешний сервис анализа и что мы ничего не храним.
 
     Отладочный дублик разработчику в тексте не упоминаем (решение владельца:
     не пугать пользователей) - он уходит тихо, сам текст предупреждения не меняет.
     """
-    return load_config()["privacy_warning"].format(provider=_vision_provider_label(trainer))
+    return load_config()["privacy_warning"].format(provider=f"Z.AI, модель {GLM_VISION_MODEL}")
 
 
-async def _run_check(target: Message, trainer: "Trainer", telegram_id: int) -> None:
+async def _run_check(
+    target: Message, trainer: Trainer, telegram_id: int, *, confirmed: bool = False, pending_bio: str = "",
+) -> None:
     """/check: новый прогон или возобновление после рестарта. Лок уже взят."""
     flow = trainer.get_profile_flow(telegram_id)
+    details = trainer.storage.get_player_details(trainer.storage.ensure_user(telegram_id))
+    if details is None or not confirmed:
+        await _request_player(target, trainer, telegram_id, PlayerEntry("check"), details)
+        return
+    trainer.player_entries.pop(telegram_id, None)
     if flow is None:
         flow = trainer.start_profile_flow(telegram_id)
-        await target.answer(t("ask_name"))
-        return
-
+    trainer.save_flow(flow, name=details.name, age=details.age)
     phase = flow.check.phase
     if phase == "name":
-        await target.answer(t("ask_name"))
+        trainer.save_flow(flow, phase="bio")
+        bio = pending_bio or flow.check.bio
+        if bio:
+            await _review_text(target, trainer, telegram_id, flow, bio)
+        else:
+            await target.answer(t("ask_bio"))
     elif phase == "bio":
         await target.answer(t("ask_bio"))
     elif phase == "menu":
@@ -681,9 +804,10 @@ async def cmd_check(message: Message) -> None:
 async def cmd_cancel(message: Message) -> None:
     trainer = _trainer(message)
     async with trainer.user_lock(message.from_user.id):
+        entry = trainer.player_entries.pop(message.from_user.id, None)
         had_flow = trainer.get_profile_flow(message.from_user.id) is not None
         trainer.close_profile_flow(message.from_user.id)
-    if had_flow:
+    if entry is not None or had_flow:
         await message.answer(t("cancel"))
 
 
@@ -723,6 +847,7 @@ async def _review_text(
             consultant_messages(
                 flow.check.name, flow.check.age or 0, bio,
                 prev_rewrite=flow.check.last_rewrite,
+                gender=trainer.profile_gender(flow),
             ),
             json_mode=True,
             temperature=0.3,
@@ -900,7 +1025,7 @@ async def _evaluate_photos(
 
     try:
         data = await trainer.vision.review_photos(
-            photo_system_prompt(),
+            photo_system_prompt(gender=trainer.profile_gender(flow)),
             photo_user_prompt(flow.check.name, flow.check.age),
             images,
         )
@@ -939,7 +1064,7 @@ async def _finish_flow(
     """Меню героинь после проверки анкеты. Лок уже взят."""
     completed = bool(flow.check.bio.strip())
     trainer.close_profile_flow(telegram_id, completed=completed)
-    await target.answer("Выбери героиню:", reply_markup=heroines_menu())
+    await target.answer("Выбери персонажа.", reply_markup=heroines_menu())
 
 
 async def _handle_photo_batch(
@@ -1027,15 +1152,20 @@ async def _media_fallback(message: Message, trainer: Trainer, kind: str = "фо�
     рассказать словами, что там, - а игрок описывает, как в реальном чате.
     """
     async with trainer.user_lock(message.from_user.id):
+        if message.from_user.id in trainer.player_entries:
+            return
         session = trainer.get_session(message.from_user.id)
         if session is None or session.is_over:
             return
         scenario = session.scenario
+        female = scenario.persona.gender == "male"
+        actor = "она" if female else "он"
+        sent = "прислала" if female else "прислал"
         if scenario.is_correspondence or scenario.is_call:
             trouble = (
-                f"он прислал {kind}, но у тебя оно не загрузилось: сеть плохая, "
+                f"{actor} {sent} {kind}, но у тебя оно не загрузилось: сеть плохая, "
                 "крутилка крутится, и всё. Пожалуйся на это коротко и по-своему "
-                "и попроси его рассказать словами, что там. Это не красная линия "
+                "и попроси описать словами, что там. Это не красная линия "
                 "и не конец разговора: просто техника подвела."
             )
             fallback = (
@@ -1044,23 +1174,23 @@ async def _media_fallback(message: Message, trainer: Trainer, kind: str = "фо�
             )
         else:
             trouble = (
-                "он протягивает тебе телефон и хочет что-то показать или включить, "
+                f"{actor} протягивает тебе телефон и хочет что-то показать или включить, "
                 "но тебе не разобрать: не видно, не слышно. Скажи коротко, что не "
                 "выходит, и попроси рассказать словами."
             )
             fallback = "Мне отсюда не видно. Расскажи, что там?"
 
         # Одна реплика в её голосе, ход игрока не списывается.
-        note = wrap_player_text(f"(прислал {kind})")
+        note = wrap_player_text(f"({sent} {kind})")
         messages = persona_messages(
             scenario,
             session.state,
             session.history + [{"role": "user", "content": note}],
             previous=session.previous,
-            turns_left=session.turns_left,
+            turns_left=None if female else session.turns_left,
             player_profile=session.player_profile,
         )
-        messages[0]["content"] += "\n\nСлужебная вводная этого хода (не его слова): " + trouble
+        messages[0]["content"] += "\n\nСлужебная вводная о вложении: " + trouble
         reply = fallback
         try:
             raw = await trainer.engine.llm.complete(
@@ -1081,6 +1211,8 @@ async def _media_fallback(message: Message, trainer: Trainer, kind: str = "фо�
 async def on_photo(message: Message) -> None:
     trainer = _trainer(message)
     if message.photo is None:
+        return
+    if message.from_user.id in trainer.player_entries:
         return
     # Фото вне «Проверки анкеты» - к сцене, если она идёт; без сцены молчим.
     flow = trainer.get_profile_flow(message.from_user.id)
@@ -1129,7 +1261,8 @@ async def _profile_text_filter(message: Message) -> bool:
     text = message.text or ""
     if not text.strip() or text.startswith("/"):
         return False
-    return trainer.profile_flow_active(message.from_user.id)
+    telegram_id = message.from_user.id
+    return telegram_id in trainer.player_entries or trainer.profile_flow_active(telegram_id)
 
 
 @router.message(_profile_text_filter)
@@ -1137,6 +1270,10 @@ async def on_profile_text(message: Message) -> None:
     trainer = _trainer(message)
     text = (message.text or "").strip()
     async with trainer.user_lock(message.from_user.id):
+        entry = trainer.player_entries.get(message.from_user.id)
+        if entry is not None:
+            await _read_player_details(message, entry, text)
+            return
         flow = trainer.get_profile_flow(message.from_user.id)
         if flow is None:
             return
@@ -1191,6 +1328,27 @@ async def on_profile_text(message: Message) -> None:
         await message.answer(t("flow_active_hint"))
 
 
+async def _read_player_details(message: Message, entry: PlayerEntry, text: str) -> None:
+    if entry.phase != "name":
+        await message.answer("Выбери вариант кнопкой в предыдущем сообщении.")
+        return
+    age_min, age_max = load_config()["age_range"]
+    if entry.purpose == "check" and looks_like_bio(text):
+        intro, bio = split_intro_bio(text, age_min, age_max)
+        if bio and len(intro.split()) <= INTRO_MAX_WORDS:
+            text, entry.bio = intro, bio
+        else:
+            entry.bio = text
+            await _ask_player_name(message)
+            return
+    parsed = parse_name_age(text, age_min, age_max)
+    if parsed is None:
+        await _ask_player_name(message)
+        return
+    entry.name_age = parsed
+    await _ask_player_gender(message, entry)
+
+
 @router.message(F.text)
 async def on_text(message: Message) -> None:
     trainer = _trainer(message)
@@ -1201,6 +1359,8 @@ async def on_text(message: Message) -> None:
     # Замок держим на весь ход, включая разбор: быстрые сообщения одного
     # пользователя обрабатываются по порядку и не дублируют разбор.
     async with trainer.user_lock(message.from_user.id):
+        if message.from_user.id in trainer.player_entries:
+            return
         session = trainer.get_session(message.from_user.id)
         if session is None:
             await message.answer("Диалог ещё не начат. /start")
@@ -1237,14 +1397,14 @@ async def on_text(message: Message) -> None:
             await _send_long(message, reply_text)
 
         if session.ended_by_persona:
-            # Красная линия: она закончила разговор. Разбор объяснит, на каком ходу.
+            male = session.scenario.persona.gender == "male"
             if session.scenario.is_call:
-                farewell = "Она положила трубку. Сейчас будет разбор - почему."
+                action = "Он положил трубку." if male else "Она положила трубку."
             elif session.scenario.is_correspondence:
-                farewell = "Она закрыла переписку. Сейчас будет разбор - почему."
+                action = "Он закрыл переписку." if male else "Она закрыла переписку."
             else:
-                farewell = "Она ушла от разговора. Сейчас будет разбор - почему."
-            await message.answer(farewell)
+                action = "Он закончил разговор." if male else "Она ушла от разговора."
+            await message.answer(f"{action} Сейчас будет разбор - почему.")
 
         if session.is_over:
             # Сюжет закончился (кончились ходы или персонаж закрыл тему) - разбираем сразу.
@@ -1257,11 +1417,14 @@ async def on_menu(callback: CallbackQuery) -> None:
     await callback.answer()
 
     action = (callback.data or "").split(":", 1)[1]
+    if action in {"main", "list"} or action.startswith("heroine:"):
+        async with trainer.user_lock(callback.from_user.id):
+            trainer.player_entries.pop(callback.from_user.id, None)
     if action == "main":
         await callback.message.answer("Главное меню:", reply_markup=heroines_menu())
         return
     if action == "list":
-        await callback.message.answer("Выбери героиню:", reply_markup=heroines_menu())
+        await callback.message.answer("Выбери персонажа.", reply_markup=heroines_menu())
         return
     if action.startswith("heroine:"):
         heroine_id = action.split(":", 1)[1]
@@ -1302,7 +1465,7 @@ async def on_profile(callback: CallbackQuery) -> None:
                 return
             flow.photo_ids = []
             trainer.save_flow(flow, phase="photos")
-            await _send_long(target, _privacy_warning(trainer))
+            await _send_long(target, _privacy_warning())
             await target.answer(
                 t("ask_photos", max=cfg_max_photos()), reply_markup=_photos_keyboard()
             )
@@ -1336,15 +1499,7 @@ async def _run(settings: Settings, scenario: Scenario) -> None:
         model=settings.deepseek_model,
     )
     # Vision для «Проверки анкеты»: без ключа фаза фото вежливо откажет.
-    vision = (
-        VisionLLM(
-            api_key=settings.vision_api_key or "",
-            base_url=settings.vision_base_url,
-            model=settings.vision_model,
-        )
-        if settings.has_vision
-        else None
-    )
+    vision = VisionLLM(api_key=settings.vision_api_key) if settings.vision_api_key else None
     storage = Storage(settings.db_path)
     trainer = Trainer(
         DialogueEngine(llm),

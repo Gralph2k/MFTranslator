@@ -47,7 +47,7 @@ def heroine_menu(heroine_id: str) -> InlineKeyboardMarkup:
         for scenario_id in heroine.scenarios
     ]
     rows.append(
-        [InlineKeyboardButton(text="Назад к героиням", callback_data="menu:list")]
+        [InlineKeyboardButton(text="Назад к персонажам", callback_data="menu:list")]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 

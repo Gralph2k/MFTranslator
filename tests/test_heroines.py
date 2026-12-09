@@ -14,10 +14,10 @@ from bot.heroines import (
 from bot.scenario import ScenarioError, all_scenarios, available_scenarios, load_scenario
 
 
-def test_two_heroines_in_order():
+def test_characters_in_order():
     catalog = heroines()
 
-    assert [heroine.id for heroine in catalog] == ["vera", "eva"]
+    assert [heroine.id for heroine in catalog] == ["vera", "eva", "vladimir", "nikolay"]
     assert catalog[0].name == "Вера"
     assert catalog[0].age == 30
     assert "редактор" in catalog[0].job
@@ -59,6 +59,12 @@ def test_story_chain_walks_through_heroines():
         "first_message/eva",
         "first_call/eva",
         "first_date/eva",
+        "first_message/vladimir",
+        "first_call/vladimir",
+        "first_date/vladimir",
+        "first_message/nikolay",
+        "first_call/nikolay",
+        "first_date/nikolay",
     ]
 
 
@@ -138,22 +144,22 @@ def test_missing_heroine_is_a_clear_error():
 
 
 def test_random_heroine_avoids_the_previous_one():
-    """Антиповтор: если в прошлой сессии была Вера, выпадает Ева."""
+    """Вера исключается, остальные персонажи доступны."""
     picked = {random_heroine(last="vera", rng=random.Random(seed)).id for seed in range(20)}
 
-    assert picked == {"eva"}
+    assert picked == {"eva", "vladimir", "nikolay"}
 
 
-def test_random_heroine_can_pick_either_without_history():
+def test_random_heroine_can_pick_any_without_history():
     picked = {
         random_heroine(last=None, rng=random.Random(seed)).id for seed in range(60)
     }
 
-    assert picked == {"vera", "eva"}
+    assert picked == {"vera", "eva", "vladimir", "nikolay"}
 
 
 def test_random_heroine_returns_catalog_object():
     heroine = random_heroine(rng=random.Random(1))
 
-    assert heroine.id in {"vera", "eva"}
+    assert heroine.id in {"vera", "eva", "vladimir", "nikolay"}
     assert heroine.first_scenario in story_scenarios()

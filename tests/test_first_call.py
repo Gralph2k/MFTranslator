@@ -48,11 +48,20 @@ def test_rules_for_a_call_forbid_actions(scenario):
     assert "Подсказка" not in rules
 
 
-def test_backstory_mentions_the_phone(scenario):
+@pytest.mark.parametrize(
+    "slug, expected",
+    [
+        ("vera", "Ты говоришь с ней по телефону - её зовут Вера, ей 30."),
+        ("vladimir", "Ты говоришь с ним по телефону - его зовут Владимир, ему 35."),
+        ("nikolay", "Ты говоришь с ним по телефону - его зовут Николай, ему 23."),
+    ],
+)
+def test_backstory_mentions_the_phone(slug, expected):
+    scenario = load_scenario(f"first_call/{slug}")
     backstory = backstory_text(scenario)
 
     assert backstory.startswith("Что происходит:")
-    assert "по телефону" in backstory
+    assert expected in backstory
     assert scenario.backstory in backstory
 
 
